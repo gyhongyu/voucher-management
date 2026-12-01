@@ -62,6 +62,121 @@ def ensure_preview_image(pdf_or_img_path, previews_dir):
 
     return None
 
+def _normalize_time_24h(hour_str, minute_str, ampm=None):
+    """將 12h/24h 時間正規化為 HH:MM（24 小時制），非法數值回傳 None"""
+    try:
+        h = int(hour_str)
+        m = int(minute_str)
+    except ValueError:
+        return None
+    if not (0 <= m <= 59):
+        return None
+    if ampm:
+        ap = ampm.strip().upper()
+        if not (1 <= h <= 12):
+            return None
+        if ap == 'AM':
+            h = 0 if h == 12 else h
+        elif ap == 'PM':
+            h = 12 if h == 12 else h + 12
+        else:
+            return None
+    else:
+        if not (0 <= h <= 23):
+            return None
+    return f"{h:02d}:{m:02d}"
+
+
+def _strip_email_headers(text):
+    """過濾郵件標頭與寄送時間行（含換行獨立之發信時間值），避免誤抓郵件時間戳"""
+    cleaned_lines = []
+    header_prefix_re = re.compile(
+        r'^\s*(?:From|To|Cc|Bcc|Date|Sent|Subject|Reply-To|Received|Message-ID|寄件者?|寄件人|收件者?|收件人|副本|密件副本|發信時間|寄送時間|郵件日期|主旨)\s*[:：]\s*(.*)$',
+        re.IGNORECASE,
+    )
+    rfc_date_re = re.compile(
+        r'\b(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun),?\s+\d{1,2}\s+[A-Za-z]{3}\s+\d{4}\s+\d{1,2}:\d{2}(?::\d{2})?(?:\s*[+-]\d{4}|\s*UTC|\s*GMT)?',
+        re.IGNORECASE,
+    )
+    skip_next = False
+    for line in text.splitlines():
+        if skip_next:
+            skip_next = False
+            continue
+        m = header_prefix_re.match(line)
+        if m:
+            if not m.group(1).strip():
+                skip_next = True
+            continue
+        line = rfc_date_re.sub('', line)
+        cleaned_lines.append(line)
+    return "\n".join(cleaned_lines)
+
+
+def _find_first_time(segment):
+    """在指定文字區段內優先找 12h AM/PM，其次找 24h HH:MM"""
+    m12 = re.search(r'(?<!\d)(0?[1-9]|1[0-2]):([0-5]\d)(?::[0-5]\d)?\s*(AM|PM)\b', segment, re.IGNORECASE)
+    if m12:
+        t = _normalize_time_24h(m12.group(1), m12.group(2), m12.group(3))
+        if t:
+            return t
+    m24 = re.search(r'(?<![\d.:])([01]?\d|2[0-3]):([0-5]\d)(?::[0-5]\d)?(?![\d.:])', segment)
+    if m24:
+        t = _normalize_time_24h(m24.group(1), m24.group(2))
+        if t:
+            return t
+    return ""
+
+
+def extract_receipt_time(filepath):
+    """
+    從 PDF 單據文字層萃取事件時間 (HH:MM, 24h)，採三級自降級策略：
+      1. 乘車/上車時間 (Trip details / Ride details / Pickup / Departure 之後首個時間)
+      2. 付款/交易/開立時間 (Paid / Payment / Transaction / Invoice / Bill / Receipt / Time 等關鍵字行)
+      3. 單據內文任意合法時間 (已剝離郵件標頭，絕不使用郵件寄送時間或 PDF 檔案時間戳)
+      4. 純圖片或無文字層回傳 ""
+    """
+    if not filepath.lower().endswith('.pdf'):
+        return ""
+    try:
+        doc = fitz.open(filepath)
+        raw_text = "\n".join(page.get_text() for page in doc)
+        doc.close()
+    except Exception:
+        return ""
+
+    if not raw_text or not raw_text.strip():
+        return ""
+
+    body = _strip_email_headers(raw_text)
+
+    # Tier 1: 乘車 / 出發時間（如 Uber Trip details 第一個上車時間）
+    trip_marker = re.search(
+        r'(?:Trip\s+details|Ride\s+details|Pick-?up(?:\s+time)?|Departure|Start\s+time|上車時間)',
+        body,
+        re.IGNORECASE,
+    )
+    if trip_marker:
+        after_marker = body[trip_marker.end():]
+        t = _find_first_time(after_marker)
+        if t:
+            return t
+
+    # Tier 2: 付款 / 交易 / 結帳 / 開立時間
+    pay_kw_re = re.compile(
+        r'(?:Paid|Payment|Transaction|Billed|Billing|Invoice|Bill\s+Date|Receipt|Order|Checkout|Issued|Time|付款|交易|結帳|開立|時間)',
+        re.IGNORECASE,
+    )
+    for line in body.splitlines():
+        if pay_kw_re.search(line):
+            t = _find_first_time(line)
+            if t:
+                return t
+
+    # Tier 3: 單據內文任意合法時間（已排除郵件標頭）
+    return _find_first_time(body)
+
+
 def parse_filename(filepath):
     filename = os.path.basename(filepath)
     # Match standard format: DD-MMM-YY-desc-amount.pdf/jpg
@@ -74,6 +189,7 @@ def parse_filename(filepath):
         date_str = f"20{year}/{month}/{day}"
         return {
             "date": date_str,
+            "time": extract_receipt_time(filepath),
             "desc": desc,
             "amount": amount,
             "customer": "",
@@ -152,6 +268,12 @@ def main():
                     prev_file = ensure_preview_image(full_p, previews_dir)
                     parsed['preview_img'] = f".previews/{prev_file}" if prev_file else parsed['rel_path']
                     other_items.append(parsed)
+
+    # 依日期 + 單據事件時間 (HH:MM) 預先升序排列，避免同日多筆單據亂序
+    sort_key = lambda item: (item.get('date', ''), item.get('time') or '00:00', os.path.basename(item.get('path', '')))
+    pr_items.sort(key=sort_key)
+    trans_items.sort(key=sort_key)
+    other_items.sort(key=sort_key)
 
     # Dynamic variables for HTML
     normalized_slug = month_name.lower().replace(" ", "_")
@@ -896,16 +1018,21 @@ def main():
                         }}
                     }});
                     
-                    // 同步更新 preview_img 屬性至快取項目中
+                    // 同步更新 preview_img 與缺漏之 time 屬性至快取項目中（不覆蓋既有編輯）
                     const pathMap = new Map();
                     [...defaultData.prItems, ...defaultData.transItems, ...defaultData.otherItems].forEach(it => {{
-                        pathMap.set(it.path, it.preview_img);
+                        pathMap.set(it.path, {{ preview_img: it.preview_img, time: it.time || '' }});
                     }});
 
                     [initialData.prItems, initialData.transItems, initialData.otherItems].forEach(list => {{
                         list.forEach(it => {{
                             if (pathMap.has(it.path)) {{
-                                it.preview_img = pathMap.get(it.path);
+                                const meta = pathMap.get(it.path);
+                                it.preview_img = meta.preview_img;
+                                if (!it.time && meta.time) {{
+                                    it.time = meta.time;
+                                    isUpdated = true;
+                                }}
                             }}
                         }});
                     }});
@@ -926,9 +1053,9 @@ def main():
                 transItems: initialData.transItems,
                 otherItems: initialData.otherItems,
                 deletedPaths: initialData.deletedPaths || [],
-                prSortAsc: false,
-                transSortAsc: false,
-                otherSortAsc: false,
+                prSortAsc: true,
+                transSortAsc: true,
+                otherSortAsc: true,
                 showToast: false,
                 toastMsg: '',
                 pressTimer: null,
@@ -1198,15 +1325,16 @@ def main():
                 }},
 
                 sortData(type) {{
+                    const cmpKey = (x) => `${{x.date || ''}} ${{x.time || '00:00'}}`;
                     if (type === 'pr') {{
                         this.prSortAsc = !this.prSortAsc;
-                        this.prItems.sort((a, b) => this.prSortAsc ? a.date.localeCompare(b.date) : b.date.localeCompare(a.date));
+                        this.prItems.sort((a, b) => this.prSortAsc ? cmpKey(a).localeCompare(cmpKey(b)) : cmpKey(b).localeCompare(cmpKey(a)));
                     }} else if (type === 'trans') {{
                         this.transSortAsc = !this.transSortAsc;
-                        this.transItems.sort((a, b) => this.transSortAsc ? a.date.localeCompare(b.date) : b.date.localeCompare(a.date));
+                        this.transItems.sort((a, b) => this.transSortAsc ? cmpKey(a).localeCompare(cmpKey(b)) : cmpKey(b).localeCompare(cmpKey(a)));
                     }} else {{
                         this.otherSortAsc = !this.otherSortAsc;
-                        this.otherItems.sort((a, b) => this.otherSortAsc ? a.date.localeCompare(b.date) : b.date.localeCompare(a.date));
+                        this.otherItems.sort((a, b) => this.otherSortAsc ? cmpKey(a).localeCompare(cmpKey(b)) : cmpKey(b).localeCompare(cmpKey(a)));
                     }}
                     this.saveToLocal();
                 }}
