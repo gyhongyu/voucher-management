@@ -32,9 +32,14 @@ if sys.platform == "win32":
     except Exception:
         pass
 
-STANDARD_PATTERN = re.compile(r'^(\d{2})-([A-Za-z]{3})-(\d{2})-(.+)-(\d+)\.(pdf|jpg|jpeg|png)$', re.IGNORECASE)
+STANDARD_PATTERN = re.compile(r'^(?!.*-Uber-(?:Notes|Gmail)-)(\d{2})-([A-Za-z]{3})-(\d{2})-(.+)-(\d+)\.(pdf|jpg|jpeg|png)$', re.IGNORECASE)
 
-KNOWN_LOCATIONS = ["gurugram", "gurgaon", "delhi", "noida", "bengaluru", "bangalore", "hyderabad", "manesar", "indore", "mumbai", "chennai"]
+KNOWN_LOCATIONS = [
+    "gurugram", "gurgaon", "delhi", "noida", "greater noida", "faridabad", "ghaziabad",
+    "bengaluru", "bangalore", "hyderabad", "manesar", "indore", "mumbai", "chennai",
+    "pune", "pimpri-chinchwad", "wakad", "hinjewadi", "ahmedabad", "kolkata",
+    "jaipur", "chandigarh", "surat", "kochi", "coimbatore", "lucknow"
+]
 
 def parse_date(date_str: str) -> Optional[str]:
     date_str = date_str.strip().replace(',', '')
@@ -155,7 +160,7 @@ def convert_images_in_dir(target_dir: Path, backup_dir: Path) -> int:
 
     return converted
 
-def parse_single_trans_pdf(file_path: Path) -> Tuple[Optional[str], Optional[int], str]:
+def parse_single_trans_pdf(file_path: Path) -> Tuple[Optional[str], Optional[int], Optional[str]]:
     """解析單張交通 PDF 單據的日期、金額與路線"""
     try:
         doc = fitz.open(str(file_path))
@@ -166,7 +171,7 @@ def parse_single_trans_pdf(file_path: Path) -> Tuple[Optional[str], Optional[int
 
         date_val = None
         amount_val = None
-        desc_val = "Gurgaon to Gurgaon"
+        desc_val = None
 
         # 1. 解析日期
         date_match = re.search(r'(\d{1,2}\s+[A-Za-z]{2,9}\s+\d{4})|([A-Za-z]{2,9}\s+\d{1,2}(?:st|nd|rd|th)?(?:,)?\s*\d{4})', text)
@@ -189,6 +194,8 @@ def parse_single_trans_pdf(file_path: Path) -> Tuple[Optional[str], Optional[int
                     locs.append("Gurgaon")
                 elif word in ["bangalore", "bengaluru"]:
                     locs.append("Bengaluru")
+                elif word in ["pune", "pimpri-chinchwad", "wakad", "hinjewadi"]:
+                    locs.append("Pune")
                 else:
                     locs.append(word.capitalize())
 
@@ -205,7 +212,7 @@ def parse_single_trans_pdf(file_path: Path) -> Tuple[Optional[str], Optional[int
         return date_val, amount_val, desc_val
     except Exception as e:
         print(f"      ❌ 解析 PDF {file_path.name} 失敗: {e}")
-        return None, None, "Gurgaon to Gurgaon"
+        return None, None, None
 
 def process_trans_pdfs(trans_dir: Path) -> Tuple[int, int]:
     """解析 Transportation 中的 PDF 並自動更名為標準格式"""
@@ -227,7 +234,7 @@ def process_trans_pdfs(trans_dir: Path) -> Tuple[int, int]:
         try:
             date_val, amount_val, desc_val = parse_single_trans_pdf(file_path)
 
-            if date_val and amount_val:
+            if date_val and amount_val and desc_val:
                 new_name = f"{date_val}-{desc_val}-{amount_val}.pdf"
                 new_path = trans_dir / new_name
                 if new_path.exists() and new_path != file_path:
@@ -307,7 +314,7 @@ def patch_single_voucher(file_input: str, month_name: str, category: str = "tran
     final_filename = src_path.name
     if category == "trans" and src_path.suffix.lower() == ".pdf":
         date_val, amount_val, desc_val = parse_single_trans_pdf(src_path)
-        if date_val and amount_val:
+        if date_val and amount_val and desc_val:
             final_filename = f"{date_val}-{desc_val}-{amount_val}.pdf"
             print(f"   ✅ 自動辨識文字成功: 日期={date_val} | 路線={desc_val} | 金額=₹{amount_val}")
         else:

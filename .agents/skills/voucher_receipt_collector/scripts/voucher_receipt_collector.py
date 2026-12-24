@@ -98,26 +98,57 @@ def is_date_in_window(dt: datetime, target_ym: tuple, span_days: int = 7) -> boo
     return False
 
 
-def collect_uber_notes(month_str, output_dir, dry_run=False, folder="Uber", span_days=7):
-    """從 NotesMaster 收集 Uber 收據 (嚴格信匣隔離，杜絕跨匣翻垃圾桶)"""
-    print(f"🔍 正在從 NotesMaster [{folder}] 匣檢索 Uber 收據...")
-    code, out, _ = _run_cmd(["py", str(NOTES_CLIENT), "mail", "list", "--folder", folder, "--json", "--limit", "100"])
-    if code != 0 or not out.strip().startswith("["):
-        print(f"❌ Notes 郵件檢索失敗或 [{folder}] 信匣為空！嚴禁跨信匣全域搜尋以防翻出垃圾桶廢件。")
-        return []
+def _is_uber_receipt_entry(item: dict) -> bool:
+    """嚴格辨識是否為 Uber 乘車收據郵件（排除預約確認、Support 通知等非收據信）"""
+    sender = str(item.get("sender_email") or item.get("sender_name") or item.get("from") or "").lower()
+    subject = str(item.get("subject") or "").lower()
+    if "trip with uber" in subject:
+        return True
+    if "noreply@uber.com" in sender and "receipt" in subject:
+        return True
+    if "uber receipts" in sender and "trip" in subject:
+        return True
+    return False
 
-    try:
-        raw_entries = json.loads(out)
-        entries = []
+
+def collect_uber_notes(month_str, output_dir, dry_run=False, folders=("Uber", "Inbox"), span_days=7):
+    """從 NotesMaster 收集 Uber 收據（僅查 Uber + Inbox 並嚴格過濾收據，嚴禁翻 Trash）"""
+    if isinstance(folders, str):
+        folders = (folders,)
+
+    entries = []
+    seen_ids = set()
+    for folder in folders:
+        print(f"🔍 正在從 NotesMaster [{folder}] 匣檢索 Uber 收據...")
+        code, out, err = _run_cmd(["py", str(NOTES_CLIENT), "mail", "list", "--folder", folder, "--json", "--limit", "100"])
+        if code != 0 or not out.strip().startswith("["):
+            detail = (err or "").strip() or (out or "").strip()
+            print(f"⚠️ Notes [{folder}] 信匣檢索失敗或為空: {detail[:200]}")
+            continue
+
+        try:
+            raw_entries = json.loads(out)
+        except Exception as e:
+            print(f"❌ 解析 Notes [{folder}] JSON 失敗: {e}")
+            continue
+
+        folder_hits = 0
         for item in raw_entries:
+            if folder.lower() != "uber" and not _is_uber_receipt_entry(item):
+                continue
             sent_time = item.get("sent_time", "")
             dt_str = sent_time[:10] if sent_time else ""
-            note_id = item.get("current_note_id", "")
+            note_id = item.get("current_note_id", "") or item.get("note_id", "")
             subject = item.get("subject", "")
-            if dt_str and note_id:
-                entries.append({"date": dt_str, "note_id": note_id, "subject": subject})
-    except Exception as e:
-        print(f"❌ 解析 Notes JSON 失敗: {e}")
+            if not dt_str or not note_id or note_id in seen_ids:
+                continue
+            seen_ids.add(note_id)
+            entries.append({"date": dt_str, "note_id": note_id, "subject": subject, "folder": folder})
+            folder_hits += 1
+        print(f"   📌 [{folder}] 符合收據條件: {folder_hits} 筆")
+
+    if not entries:
+        print("❌ [Uber/Inbox] 皆未檢索到任何 Uber 收據！")
         return []
 
     target_ym = parse_month_filter(month_str)
@@ -132,20 +163,21 @@ def collect_uber_notes(month_str, output_dir, dry_run=False, folder="Uber", span
         if not is_date_in_window(dt, target_ym, span_days=span_days):
             continue
 
-        target_name = f"{dt.strftime('%d-%b-%y')}-Uber-Notes-{note_id}.pdf"
-        target_file = output_dir / target_name
+        target_name = f"{dt.strftime('%d-%b-%y')}-Uber-Notes-id_{note_id}.pdf"
+        target_file = Path(output_dir).resolve() / target_name
         if target_file.exists():
             print(f"   ⏩ [跳過] 檔案已存在: {target_name}")
             collected.append(target_file)
             continue
 
-        print(f"   📥 正在導出 [{dt_str}] NoteID:{note_id} ➔ {target_name}")
+        print(f"   📥 正在導出 [{dt_str}] ({item.get('folder')}) NoteID:{note_id} ➔ {target_name}")
         if not dry_run:
             c, o, e = _run_cmd(["py", str(NOTES_CLIENT), "mail", "export-pdf", note_id, "-o", str(target_file)])
             if c == 0:
                 collected.append(target_file)
             else:
-                print(f"   ❌ 導出失敗: {e}")
+                err_detail = (e or "").strip() or (o or "").strip() or f"exit_code={c}"
+                print(f"   ❌ 導出失敗: {err_detail}")
         else:
             collected.append(target_file)
 
@@ -187,8 +219,8 @@ def collect_uber_gmail(month_str, output_dir, dry_run=False):
         if month_str and month_str.lower() not in [month_label_1.lower(), month_label_2.lower()]:
             continue
 
-        target_name = f"{dt.strftime('%d-%b-%y')}-Uber-Gmail-{thread_id}.pdf"
-        target_file = output_dir / target_name
+        target_name = f"{dt.strftime('%d-%b-%y')}-Uber-Gmail-id_{thread_id}.pdf"
+        target_file = Path(output_dir).resolve() / target_name
         if target_file.exists():
             print(f"   ⏩ [跳過] 檔案已存在: {target_name}")
             continue
@@ -199,7 +231,8 @@ def collect_uber_gmail(month_str, output_dir, dry_run=False):
             if c == 0:
                 collected.append(target_file)
             else:
-                print(f"   ❌ 導出失敗: {e}")
+                err_detail = (e or "").strip() or (o or "").strip() or f"exit_code={c}"
+                print(f"   ❌ 導出失敗: {err_detail}")
         else:
             collected.append(target_file)
 
