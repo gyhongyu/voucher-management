@@ -111,7 +111,12 @@ def _is_uber_receipt_entry(item: dict) -> bool:
     return False
 
 
-def collect_uber_notes(month_str, output_dir, dry_run=False, folders=("Uber", "Inbox"), span_days=7):
+def _trash_notes_mail(note_id: str) -> tuple:
+    """將已成功導出的 Notes 收據郵件安全移至垃圾桶 (Trash)"""
+    return _run_cmd(["py", str(NOTES_CLIENT), "mail", "move-to-trash", note_id])
+
+
+def collect_uber_notes(month_str, output_dir, dry_run=False, folders=("Uber", "Inbox"), span_days=7, keep_mail=False):
     """從 NotesMaster 收集 Uber 收據（僅查 Uber + Inbox 並嚴格過濾收據，嚴禁翻 Trash）"""
     if isinstance(folders, str):
         folders = (folders,)
@@ -173,8 +178,15 @@ def collect_uber_notes(month_str, output_dir, dry_run=False, folders=("Uber", "I
         print(f"   📥 正在導出 [{dt_str}] ({item.get('folder')}) NoteID:{note_id} ➔ {target_name}")
         if not dry_run:
             c, o, e = _run_cmd(["py", str(NOTES_CLIENT), "mail", "export-pdf", note_id, "-o", str(target_file)])
-            if c == 0:
+            if c == 0 and target_file.exists() and target_file.stat().st_size > 0:
                 collected.append(target_file)
+                if not keep_mail:
+                    tc, to, te = _trash_notes_mail(note_id)
+                    if tc == 0:
+                        print(f"   🗑️ [已移至垃圾桶] NoteID:{note_id}")
+                    else:
+                        t_err = (te or "").strip() or (to or "").strip() or f"exit_code={tc}"
+                        print(f"   ⚠️ [移至垃圾桶失敗] NoteID:{note_id}: {t_err}")
             else:
                 err_detail = (e or "").strip() or (o or "").strip() or f"exit_code={c}"
                 print(f"   ❌ 導出失敗: {err_detail}")
@@ -254,11 +266,11 @@ def cmd_collect(args):
 
     all_files = []
     if source == "notes":
-        all_files.extend(collect_uber_notes(month, out_dir, args.dry_run, span_days=span_days))
+        all_files.extend(collect_uber_notes(month, out_dir, args.dry_run, span_days=span_days, keep_mail=args.keep_mail))
     elif source == "gmail":
         all_files.extend(collect_uber_gmail(month, out_dir, args.dry_run))
     elif source == "all":
-        all_files.extend(collect_uber_notes(month, out_dir, args.dry_run, span_days=span_days))
+        all_files.extend(collect_uber_notes(month, out_dir, args.dry_run, span_days=span_days, keep_mail=args.keep_mail))
         all_files.extend(collect_uber_gmail(month, out_dir, args.dry_run))
 
     print("-" * 65)
@@ -278,6 +290,7 @@ def main():
     p_col.add_argument("--span-days", type=int, default=7, help="跨月底連貫行程寬容天數 (預設: 7 天)")
     p_col.add_argument("-o", "--output", default="Transportation", help="存檔輸出資料夾 (預設: Transportation)")
     p_col.add_argument("--dry-run", action="store_true", help="僅列出欲收集項目，不實際下載")
+    p_col.add_argument("--keep-mail", action="store_true", help="導出成功後保留 Notes 原郵件（預設自動移至垃圾桶 Trash）")
 
     # status
     p_stat = subparsers.add_parser("status", help="檢查與測試底座連線狀態")

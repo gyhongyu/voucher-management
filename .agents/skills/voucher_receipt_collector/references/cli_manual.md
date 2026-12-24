@@ -25,4 +25,7 @@ py .agents/skills/voucher_receipt_collector/scripts/voucher_receipt_collector.py
 
 # 3. 預演模式 (Dry-Run：僅掃描列出，不實際轉檔下載)
 py .agents/skills/voucher_receipt_collector/scripts/voucher_receipt_collector.py collect --month Sep-26 --dry-run
+
+# 4. 導出後保留原信 (預設在 PDF 物理落盤且 size > 0 後，自動將原 Notes 郵件安全移至垃圾桶 Trash)
+py .agents/skills/voucher_receipt_collector/scripts/voucher_receipt_collector.py collect --source notes --month Dec-26 --keep-mail
 ```
